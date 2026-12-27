@@ -14,6 +14,42 @@ from frappe.utils.password import decrypt, encrypt
 from kefiya.utils import bank_logo
 
 class KefiyaLogin(Document):
+    def validate(self):
+        self.warn_about_same_bank_login()
+
+    def warn_about_same_bank_login(self):
+        """Point to Import All Accounts when another login has the same bank login.
+
+        A second Kefiya Login for another account of the same online banking
+        access works, but has its own bank connection, so the bank asks for a
+        TAN for each, and transfers between the accounts are easy to mix up.
+        """
+        if not (self.blz and self.fints_login):
+            return
+        if not (self.has_value_changed("blz") or self.has_value_changed("fints_login")):
+            return
+
+        others = frappe.get_all(
+            "Kefiya Login",
+            filters={
+                "blz": self.blz,
+                "fints_login": self.fints_login,
+                "name": ["!=", self.name or ""],
+            },
+            pluck="name",
+        )
+        if others:
+            frappe.msgprint(
+                _(
+                    "Kefiya Login {0} already uses this bank login. To import"
+                    " several accounts of one bank login, tick Import All"
+                    " Accounts there instead: each Kefiya Login has its own bank"
+                    " connection, so the bank asks for a TAN for each."
+                ).format(", ".join(frappe.bold(name) for name in others)),
+                title=_("Same Bank Login"),
+                indicator="orange",
+            )
+
     def on_update(self):
         # Covers a logo uploaded or removed by hand in the form sidebar.
         if self.has_value_changed("bank_logo"):

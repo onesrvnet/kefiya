@@ -483,3 +483,26 @@ class TestRunImport(BankAccountsTestCase):
         controller, _bank = self.controller({})
         with self.assertRaises(fints_import.NoAccountChosen):
             fints_import.run_import(controller, self.kefiya_import.name)
+
+
+class TestSameBankLogin(BankAccountsTestCase):
+    def make_login(self, name):
+        with patch.object(KefiyaLogin, "fetch_bank_logo"):
+            return frappe.get_doc({
+                "doctype": "Kefiya Login",
+                "login_name": f"{PREFIX} {name}",
+                "fints_url": "https://fints.example.com/fints",
+                "blz": "12030000",
+                "fints_login": "same-login",
+                "fints_password": "test",
+                "company": COMPANY,
+                "erpnext_account": frappe.db.get_value("Bank Account", self.giro, "account"),
+                "bank_account": self.giro,
+            }).insert()
+
+    def test_second_login_with_the_same_bank_login_points_to_import_all_accounts(self):
+        self.make_login("Giro")
+        with patch("frappe.msgprint") as msgprint:
+            self.make_login("Savings")
+        msgprint.assert_called_once()
+        self.assertIn("Import All", msgprint.call_args.args[0])

@@ -46,10 +46,11 @@
    "label": "FinTS Connection"
   },
   {
+   "description": "A name of your choice for this bank connection, e.g. \"Commerzbank\". Only used in Kefiya, never sent to the bank.",
    "fieldname": "login_name",
    "fieldtype": "Data",
    "in_list_view": 1,
-   "label": "Login Name",
+   "label": "Name",
    "reqd": 1,
    "unique": 1
   },
@@ -70,10 +71,11 @@
    "fieldtype": "Column Break"
   },
   {
+   "description": "Your online banking login name, as your bank gave it to you (e.g. Teilnehmernummer, Anmeldename or Legitimations-ID). One login can import all its accounts: see Import All Accounts.",
    "fieldname": "fints_login",
    "fieldtype": "Data",
    "in_list_view": 1,
-   "label": "Username/Login",
+   "label": "FinTS Login Name",
    "reqd": 1
   },
   {
@@ -101,6 +103,7 @@
    "label": "Load Accounts"
   },
   {
+   "description": "The main account. Its transactions go into the Bank Account below.",
    "fieldname": "account_iban",
    "fieldtype": "Select",
    "label": "Account IBAN"
@@ -238,7 +241,7 @@
  "icon": "fa fa-university",
  "image_field": "bank_logo",
  "links": [],
- "modified": "2026-12-27 13:00:00.000000",
+ "modified": "2026-12-27 14:00:00.000000",
  "modified_by": "Administrator",
  "module": "Kefiya",
  "name": "Kefiya Login",
