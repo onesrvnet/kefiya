@@ -13,7 +13,7 @@ import mt940
 import threading
 
 from dateutil.relativedelta import relativedelta
-from fints.camt_parser import camt053_to_dict
+from fints.camt_parser import _add_backwards_compat_keys, _parse_element
 from fints.client import FinTS3PinTanClient, FinTSClientMode, NeedTANResponse, NeedRetryResponse
 from fints.exceptions import (
     FinTSClientPINError,
@@ -24,6 +24,7 @@ from fints.exceptions import (
 from fints.models import Transaction as CamtTransaction
 from fints.segments.statement import HKCAZ1, HKKAZ5, HKKAZ6, HKKAZ7
 from fints.utils import mt940_to_array
+from lxml import etree
 
 from frappe import _
 from frappe.utils import now_datetime
@@ -301,13 +302,14 @@ def open_dialog(client):
 
 
 def get_booked_and_pending(client, account, start_date, end_date):
-    """The booked and the pending transactions of one account, from one bank request.
+    """The booked and the pending transactions of one account.
 
     Does what fints' get_transactions does, but keeps the pending
     transactions apart: get_transactions drops them, or with
     include_pending mixes them in with the booked ones. Pending means the
     bank has not booked them yet, which is usually the case for today's
-    transactions. Uses fints internals; pyproject.toml pins fints.
+    transactions. Asks in MT940 and, if that brings nothing, in CAMT. Uses
+    fints internals; pyproject.toml pins fints.
 
     :return: (booked, pending), or the NeedTANResponse if the bank wants a TAN
     """
@@ -316,40 +318,128 @@ def get_booked_and_pending(client, account, start_date, end_date):
             hkkaz = client._find_highest_supported_command(HKKAZ5, HKKAZ6, HKKAZ7)
         except FinTSUnsupportedOperation:
             # no MT940, so CAMT
-            hkcaz = client._find_highest_supported_command(HKCAZ1)
-            result = client._get_transactions_xml(dialog, hkcaz, account, start_date, end_date)
-            if isinstance(result, NeedTANResponse):
-                return result
-            booked_streams, pending_streams = result
-            return (
-                [CamtTransaction(t) for s in booked_streams for t in camt053_to_dict(s)],
-                [CamtTransaction(t) for s in pending_streams if s for t in camt053_to_dict(s)],
-            )
+            return get_camt_booked_and_pending(client, dialog, account, start_date, end_date)
 
-        def split_booked_and_pending(responses):
-            # As in fints: some banks split the data arbitrarily, so join
-            # before parsing; MT940 uses a subset of ISO 8859.
-            booked = "".join(seg.statement_booked.decode("iso-8859-1") for seg in responses)
-            pending = "".join(
-                seg.statement_pending.decode("iso-8859-1") for seg in responses if seg.statement_pending
-            )
-            return (
-                mt940_to_array(booked) if booked.strip() else [],
-                mt940_to_array(pending) if pending.strip() else [],
-            )
+        result = get_mt940_booked_and_pending(client, dialog, hkkaz, account, start_date, end_date)
+        if isinstance(result, NeedTANResponse):
+            return result
+        booked, pending = result
+        if booked or pending or not account_allows(client, account, "HKCAZ"):
+            return result
 
-        return client._fetch_with_touchdowns(
-            dialog,
-            lambda touchdown: hkkaz(
-                account=hkkaz._fields["account"].type.from_sepa_account(account),
-                all_accounts=False,
-                date_start=start_date,
-                date_end=end_date,
-                touchdown_point=touchdown,
-            ),
-            split_booked_and_pending,
-            "HIKAZ",
+        # Nothing in MT940, so ask once more in CAMT: Commerzbank moves FinTS
+        # to CAMT and answers 3010 "no entries" in MT940 for a Tagesgeld
+        # account. Only for an account that the bank lists with HKCAZ.
+        try:
+            camt = get_camt_booked_and_pending(client, dialog, account, start_date, end_date)
+        except FinTSUnsupportedOperation:
+            return result  # the bank parameters don't offer HKCAZ
+        if isinstance(camt, NeedTANResponse):
+            # not worth a TAN for an account that may just have no transactions
+            return result
+        return camt
+
+
+def get_mt940_booked_and_pending(client, dialog, hkkaz, account, start_date, end_date):
+    """Fetch with HKKAZ; see get_booked_and_pending."""
+
+    def split_booked_and_pending(responses):
+        # As in fints: some banks split the data arbitrarily, so join
+        # before parsing; MT940 uses a subset of ISO 8859.
+        booked = "".join(seg.statement_booked.decode("iso-8859-1") for seg in responses)
+        pending = "".join(
+            seg.statement_pending.decode("iso-8859-1") for seg in responses if seg.statement_pending
         )
+        return (
+            mt940_to_array(booked) if booked.strip() else [],
+            mt940_to_array(pending) if pending.strip() else [],
+        )
+
+    return client._fetch_with_touchdowns(
+        dialog,
+        lambda touchdown: hkkaz(
+            account=hkkaz._fields["account"].type.from_sepa_account(account),
+            all_accounts=False,
+            date_start=start_date,
+            date_end=end_date,
+            touchdown_point=touchdown,
+        ),
+        split_booked_and_pending,
+        "HIKAZ",
+    )
+
+
+def get_camt_booked_and_pending(client, dialog, account, start_date, end_date):
+    """Fetch with HKCAZ; see get_booked_and_pending."""
+    hkcaz = client._find_highest_supported_command(HKCAZ1)
+    result = client._get_transactions_xml(dialog, hkcaz, account, start_date, end_date)
+    if isinstance(result, NeedTANResponse):
+        return result
+    booked_streams, pending_streams = result
+    return (
+        [t for s in booked_streams if s for t in camt_transactions(s)],
+        [t for s in pending_streams if s for t in camt_transactions(s)],
+    )
+
+
+def account_allows(client, account, transaction):
+    """Whether the bank lists the transaction, e.g. HKCAZ, as allowed for the account.
+
+    False if the bank does not say: the user parameter data (UPD) list what
+    each account allows.
+    """
+    for upd in client.upd.find_segments("HIUPD"):
+        account_information = getattr(upd, "account_information", None)
+        if upd.iban != account.iban and not (
+            account_information and account.accountnumber
+            and account_information.account_number == account.accountnumber
+            and account_information.subaccount_number == account.subaccount
+        ):
+            continue
+        return any(
+            allowed.transaction == transaction for allowed in upd.allowed_transactions or []
+        )
+    return False
+
+
+def _camt_date(record, prefix):
+    """The date of a camt date element, which holds either a date or a date and time."""
+    return record.get(prefix + ".Date") or (record.get(prefix + ".DateTime") or "")[:10] or None
+
+
+def camt_transactions(xml_data):
+    """The entries of a camt.052 (or camt.053) document as fints' camt053_to_dict reads them.
+
+    fints' reader fails on an entry without a booking date and a value date
+    as plain dates, e.g. a pending entry or one dated with date and time.
+    The keys stay as fints makes them: the import builds its transaction ids
+    from them.
+    """
+    if isinstance(xml_data, str):
+        xml_data = xml_data.encode("utf-8")
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    root = etree.fromstring(xml_data, parser)
+    for elem in root.iter():
+        if isinstance(elem.tag, str) and "}" in elem.tag:
+            elem.tag = elem.tag.split("}", 1)[1]
+
+    account_currency = root.xpath("//Rpt/Acct/Ccy/text() | //Stmt/Acct/Ccy/text()")
+    account_currency = account_currency[0] if account_currency else None
+
+    transactions = []
+    for entry in root.xpath("//Ntry"):
+        record = _parse_element(entry)
+        amount = entry.find("Amt")
+        currency = (amount.get("Ccy") if amount is not None else None) or account_currency
+        booking_date = _camt_date(record, "BookingDate")
+        value_date = _camt_date(record, "ValueDate")
+        if not (booking_date or value_date):
+            raise ValueError(_("A CAMT entry of the bank has no date: {0}").format(record))
+        record["BookingDate.Date"] = booking_date or value_date
+        record["ValueDate.Date"] = value_date or booking_date
+        _add_backwards_compat_keys(record, currency)
+        transactions.append(CamtTransaction(record))
+    return transactions
 
 
 def _to_json(transactions):

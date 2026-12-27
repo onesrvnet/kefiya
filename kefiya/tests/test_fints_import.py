@@ -13,6 +13,7 @@ from kefiya.kefiya.doctype.kefiya_login.kefiya_login import KefiyaLogin
 from kefiya.utils import fints_controller, fints_import
 from kefiya.utils.import_bank_transaction import (
     ImportBankTransaction,
+    flatten_transactions,
     read_transaction,
     split_counterparty_account,
 )
@@ -120,6 +121,127 @@ class TestBookedAndPending(FrappeTestCase):
             fints_controller.get_booked_and_pending(client, sepa_account(SAVINGS_IBAN), None, None),
             tan_request,
         )
+
+
+# A camt.052 report: a booked entry, and a pending one dated with date and
+# time and without booking date (names and numbers made up)
+CAMT_REPORT = """<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+ <BkToCstmrAcctRpt>
+  <GrpHdr><MsgId>1</MsgId><CreDtTm>2026-12-27T10:00:00</CreDtTm></GrpHdr>
+  <Rpt>
+   <Id>1</Id>
+   <Acct><Id><IBAN>{savings}</IBAN></Id><Ccy>EUR</Ccy></Acct>
+   <Ntry>
+    <Amt Ccy="EUR">500.00</Amt>
+    <CdtDbtInd>CRDT</CdtDbtInd>
+    <Sts><Cd>BOOK</Cd></Sts>
+    <BookgDt><Dt>2026-12-04</Dt></BookgDt>
+    <ValDt><Dt>2026-12-04</Dt></ValDt>
+    <BkTxCd><Prtry><Cd>NTRF+166</Cd></Prtry></BkTxCd>
+    <NtryDtls><TxDtls><RltdPties>
+     <Dbtr><Pty><Nm>JANE DOE</Nm></Pty></Dbtr>
+     <DbtrAcct><Id><IBAN>{giro}</IBAN></Id></DbtrAcct>
+    </RltdPties><RmtInf><Ustrd>Umbuchung</Ustrd></RmtInf></TxDtls></NtryDtls>
+    <AddtlNtryInf>GUTSCHRIFT</AddtlNtryInf>
+   </Ntry>
+   <Ntry>
+    <Amt Ccy="EUR">1000.00</Amt>
+    <CdtDbtInd>DBIT</CdtDbtInd>
+    <Sts><Cd>PDNG</Cd></Sts>
+    <ValDt><DtTm>2026-12-19T00:00:00</DtTm></ValDt>
+    <BkTxCd><Prtry><Cd>NTRF+116</Cd></Prtry></BkTxCd>
+    <NtryDtls><TxDtls><RltdPties>
+     <Cdtr><Pty><Nm>JANE DOE</Nm></Pty></Cdtr>
+     <CdtrAcct><Id><IBAN>{giro}</IBAN></Id></CdtrAcct>
+    </RltdPties><RmtInf><Ustrd>Rueckbuchung</Ustrd></RmtInf></TxDtls></NtryDtls>
+   </Ntry>
+  </Rpt>
+ </BkToCstmrAcctRpt>
+</Document>""".format(savings=SAVINGS_IBAN, giro=GIRO_IBAN).encode()
+
+
+def bank_lists(iban, *transactions):
+    """User parameter data (UPD) of an account that allows these transactions."""
+    return MagicMock(
+        iban=iban,
+        account_information=None,
+        allowed_transactions=[MagicMock(transaction=t) for t in transactions],
+    )
+
+
+class TestCamt(FrappeTestCase):
+    """CAMT: read entries fints can't, and ask in CAMT when MT940 brings nothing."""
+
+    def client(self, booked_mt940="", camt=None, upd=()):
+        segment = MagicMock(statement_booked=booked_mt940.encode("iso-8859-1"), statement_pending=None)
+        client = MagicMock()
+
+        def fetch_with_touchdowns(dialog, segment_factory, response_processor, *args):
+            return response_processor([segment])
+        client._fetch_with_touchdowns.side_effect = fetch_with_touchdowns
+        client._get_transactions_xml.return_value = camt
+        client.upd.find_segments.return_value = list(upd)
+        return client
+
+    def fetch(self, client):
+        return fints_controller.get_booked_and_pending(client, sepa_account(SAVINGS_IBAN), None, None)
+
+    def test_reads_entries_without_plain_dates(self):
+        # as the import gets them: as json, from the file attached to the import
+        stored = fints_controller._to_json(fints_controller.camt_transactions(CAMT_REPORT))
+        transactions = [read_transaction(t) for t in flatten_transactions(stored)]
+
+        self.assertEqual(
+            [(t.date, t.status, t.amount, t.applicant_name, t.applicant_iban) for t in transactions],
+            [("2026-12-04", "c", 500.0, "JANE DOE", GIRO_IBAN),
+             ("2026-12-19", "d", 1000.0, "JANE DOE", GIRO_IBAN)],
+        )
+        self.assertEqual(transactions[0].posting_text, "GUTSCHRIFT")
+
+    def test_asks_in_camt_if_mt940_brings_nothing(self):
+        client = self.client(
+            camt=([CAMT_REPORT], [None]),
+            upd=[bank_lists(GIRO_IBAN, "HKKAZ"), bank_lists(SAVINGS_IBAN, "HKKAZ", "HKCAZ")],
+        )
+
+        booked, pending = self.fetch(client)
+
+        self.assertEqual(len(booked), 2)
+        self.assertEqual(pending, [])
+        self.assertEqual(client._get_transactions_xml.call_args.args[2], sepa_account(SAVINGS_IBAN))
+
+    def test_not_in_camt_if_the_account_does_not_allow_it(self):
+        client = self.client(
+            camt=([CAMT_REPORT], [None]),
+            upd=[bank_lists(GIRO_IBAN, "HKKAZ", "HKCAZ"), bank_lists(SAVINGS_IBAN, "HKKAZ")],
+        )
+        self.assertEqual(self.fetch(client), ([], []))
+        client._get_transactions_xml.assert_not_called()
+
+    def test_not_in_camt_if_mt940_brings_transactions(self):
+        client = self.client(
+            booked_mt940=BOOKED_MT940,
+            camt=([CAMT_REPORT], [None]),
+            upd=[bank_lists(SAVINGS_IBAN, "HKKAZ", "HKCAZ")],
+        )
+        booked, pending = self.fetch(client)
+        self.assertEqual(booked[0].data["applicant_name"], "JANE DOE")
+        client._get_transactions_xml.assert_not_called()
+
+    def test_no_tan_for_camt(self):
+        client = self.client(
+            camt=MagicMock(spec=fints_controller.NeedTANResponse),
+            upd=[bank_lists(SAVINGS_IBAN, "HKKAZ", "HKCAZ")],
+        )
+        self.assertEqual(self.fetch(client), ([], []))
+
+    def test_no_camt_in_the_bank_parameters(self):
+        client = self.client(upd=[bank_lists(SAVINGS_IBAN, "HKKAZ", "HKCAZ")])
+        client._find_highest_supported_command.side_effect = [
+            MagicMock(), fints_controller.FinTSUnsupportedOperation(),
+        ]
+        self.assertEqual(self.fetch(client), ([], []))
 
 
 class TestReadTransaction(FrappeTestCase):
