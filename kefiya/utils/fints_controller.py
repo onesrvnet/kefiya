@@ -13,8 +13,17 @@ import mt940
 import threading
 
 from dateutil.relativedelta import relativedelta
+from fints.camt_parser import camt053_to_dict
 from fints.client import FinTS3PinTanClient, FinTSClientMode, NeedTANResponse, NeedRetryResponse
-from fints.exceptions import FinTSClientPINError, FinTSClientTemporaryAuthError, FinTSSCARequiredError
+from fints.exceptions import (
+    FinTSClientPINError,
+    FinTSClientTemporaryAuthError,
+    FinTSSCARequiredError,
+    FinTSUnsupportedOperation,
+)
+from fints.models import Transaction as CamtTransaction
+from fints.segments.statement import HKCAZ1, HKKAZ5, HKKAZ6, HKKAZ7
+from fints.utils import mt940_to_array
 
 from frappe import _
 from frappe.utils import now_datetime
@@ -162,12 +171,18 @@ class _BankTrafficRecorder(logging.Handler):
         self.thread = threading.get_ident()
         self.messages = []
         self.bank_errors = []
+        # every response code of the bank, e.g. 3010 "no transactions"
+        self.responses = []
 
     def emit(self, record):
         if record.thread != self.thread:
             return
         self.messages.append(record.getMessage())
         code = getattr(record, "fints_response_code", None)
+        if code:
+            response = (code, getattr(record, "fints_response_text", ""))
+            if response not in self.responses:
+                self.responses.append(response)
         if code and code.startswith("9"):
             error = (code, getattr(record, "fints_response_text", ""))
             if error not in self.bank_errors:
@@ -207,7 +222,8 @@ def log_bank_traffic_on_error(client, title, log_only=Exception):
     was sent and what the bank's server answered, so record both.
 
     Yields a dict whose "name" is set to the Error Log once one was written,
-    and whose "bank_errors" holds the bank's 9xxx responses as (code, text).
+    whose "bank_errors" holds the bank's 9xxx responses as (code, text), and
+    whose "responses" holds all the bank's response codes once the block ends.
 
     :param log_only: Exception class or tuple to log; other errors pass unlogged
     """
@@ -230,6 +246,7 @@ def log_bank_traffic_on_error(client, title, log_only=Exception):
                 yield error_log
             finally:
                 fints_logger.removeHandler(recorder)
+                error_log.responses = recorder.responses
     except (TanInteractionRequired, FetchFailed):
         raise
     except log_only:
@@ -283,26 +300,92 @@ def open_dialog(client):
     return client
 
 
+def get_booked_and_pending(client, account, start_date, end_date):
+    """The booked and the pending transactions of one account, from one bank request.
+
+    Does what fints' get_transactions does, but keeps the pending
+    transactions apart: get_transactions drops them, or with
+    include_pending mixes them in with the booked ones. Pending means the
+    bank has not booked them yet, which is usually the case for today's
+    transactions. Uses fints internals; pyproject.toml pins fints.
+
+    :return: (booked, pending), or the NeedTANResponse if the bank wants a TAN
+    """
+    with client._get_dialog() as dialog:
+        try:
+            hkkaz = client._find_highest_supported_command(HKKAZ5, HKKAZ6, HKKAZ7)
+        except FinTSUnsupportedOperation:
+            # no MT940, so CAMT
+            hkcaz = client._find_highest_supported_command(HKCAZ1)
+            result = client._get_transactions_xml(dialog, hkcaz, account, start_date, end_date)
+            if isinstance(result, NeedTANResponse):
+                return result
+            booked_streams, pending_streams = result
+            return (
+                [CamtTransaction(t) for s in booked_streams for t in camt053_to_dict(s)],
+                [CamtTransaction(t) for s in pending_streams if s for t in camt053_to_dict(s)],
+            )
+
+        def split_booked_and_pending(responses):
+            # As in fints: some banks split the data arbitrarily, so join
+            # before parsing; MT940 uses a subset of ISO 8859.
+            booked = "".join(seg.statement_booked.decode("iso-8859-1") for seg in responses)
+            pending = "".join(
+                seg.statement_pending.decode("iso-8859-1") for seg in responses if seg.statement_pending
+            )
+            return (
+                mt940_to_array(booked) if booked.strip() else [],
+                mt940_to_array(pending) if pending.strip() else [],
+            )
+
+        return client._fetch_with_touchdowns(
+            dialog,
+            lambda touchdown: hkkaz(
+                account=hkkaz._fields["account"].type.from_sepa_account(account),
+                all_accounts=False,
+                date_start=start_date,
+                date_end=end_date,
+                touchdown_point=touchdown,
+            ),
+            split_booked_and_pending,
+            "HIKAZ",
+        )
+
+
+def _to_json(transactions):
+    return json.loads(json.dumps(transactions, cls=mt940.JSONEncoder))
+
+
 def fetch_fints_transactions(client, account, start_date, end_date):
-    """Fetch transactions and turn the bank's refusals into clear messages.
+    """Fetch the booked transactions; see fetch_fints_statement.
+
+    :return: Transactions as json object list
+    """
+    return fetch_fints_statement(client, account, start_date, end_date).booked
+
+
+def fetch_fints_statement(client, account, start_date, end_date):
+    """Fetch booked and pending transactions and turn the bank's refusals into clear messages.
 
     Used by both controllers.
 
-    :return: Transactions as json object list
+    :return: frappe._dict with "booked" and "pending", each as json object list
     """
     error_log = frappe._dict()
     try:
         with log_bank_traffic_on_error(client, _("Kefiya: Could not fetch transactions")) as error_log, \
                 open_dialog(client):
             try:
-                transactions = client.get_transactions(account, start_date, end_date)
+                result = get_booked_and_pending(client, account, start_date, end_date)
             except FinTSSCARequiredError:
                 throw_fetch_tan_required()
-            if isinstance(transactions, NeedTANResponse):
+            if isinstance(result, NeedTANResponse):
                 throw_fetch_tan_required()
-            return json.loads(
-                json.dumps(transactions, cls=mt940.JSONEncoder)
-            )
+            booked, pending = result
+            statement = frappe._dict(booked=_to_json(booked), pending=_to_json(pending))
+        # what the bank answered, e.g. why an account came back empty
+        statement.bank_responses = [list(r) for r in error_log.get("responses") or []]
+        return statement
     except FetchFailed:
         raise
     except Exception:
@@ -772,84 +855,15 @@ class FinTSController:
         )
 
     def import_fints_transactions(self, kefiya_import):
-        """Create payment entries by FinTS transactions.
+        """Create Bank Transactions from the FinTS transactions of the login's accounts.
 
         :param kefiya_import: kefiya_import doc name
         :type kefiya_import: str
-        :return: List of max 10 transactions and all new payment entries
+        :return: The booked and pending transactions and the new Bank Transactions
         """
-        try:
-            self.interactive.show_progress_realtime(
-                _("Start transaction import"), 40, reload=False
-            )
-            curr_doc = frappe.get_doc("Kefiya Import", kefiya_import)
-            new_bank_transactions = None
-            tansactions = self.get_fints_transactions(
-                curr_doc.from_date,
-                curr_doc.to_date
-            )
+        from .fints_import import import_or_explain
 
-            if(len(tansactions) == 0):
-                frappe.msgprint(_("No transaction found"))
-            else:
-                try:
-                    save_file(
-                        kefiya_import + ".json",
-                        json.dumps(
-                            tansactions, ensure_ascii=False
-                        ).replace(",", ",\n").encode('utf8'),
-                        'Kefiya Import',
-                        kefiya_import,
-                        folder='Home/Attachments/FinTS',
-                        decode=False,
-                        is_private=1,
-                        df=None
-                    )
-                except Exception as e:
-                    frappe.throw(_("Failed to attach file"), e)
-
-                # Some banks (CAMT) nest one list of transactions per statement
-                # instead of returning one flat list (MT940), so tansactions[0]
-                # can itself be a list -> guard against both shapes here.
-                first_txn = tansactions[0][0] if isinstance(tansactions[0], list) else tansactions[0]
-                last_txn = tansactions[-1][-1] if isinstance(tansactions[-1], list) else tansactions[-1]
-                curr_doc.start_date = first_txn.get("date") or first_txn.get("ValueDate.Date")
-                curr_doc.end_date = last_txn.get("date") or last_txn.get("ValueDate.Date")
-
-                importer = ImportBankTransaction(self.kefiya_login, self.interactive)
-                importer.old_kefiya_import(tansactions)
-
-                if len(importer.bank_transactions) == 0:
-                    frappe.msgprint(_("No new payments found"))
-                else:
-                    # Save payment entries
-                    frappe.db.commit()
-
-                    frappe.msgprint(_(
-                        "Found a total of '{0}' payments"
-                    ).format(
-                        len(importer.bank_transactions)
-                    ))
-                new_bank_transactions = importer.bank_transactions
-
-            curr_doc.submit()
-            self.interactive.show_progress_realtime(
-                _("Bank Transaction import completed"), 100, reload=False
-            )
-
-            # auto_assignment = AssignmentController().auto_assign_payments()
-            return {
-                "transactions": tansactions,
-                "payments": new_bank_transactions,
-                # "assignment": auto_assignment
-            }
-        except FetchFailed:
-            # Already a clear message for the user; don't wrap it
-            raise
-        except Exception as e:
-            frappe.throw(_(
-                "Error parsing transactions<br>{0}"
-            ).format(str(e)), frappe.get_traceback())
+        return import_or_explain(self, kefiya_import)
 
 
 class FinTSInteractive:

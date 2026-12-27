@@ -281,85 +281,15 @@ class FinTSController:
         )
 
     def import_fints_transactions(self, kefiya_import):
-        """Create payment entries by FinTS transactions.
+        """Create Bank Transactions from the FinTS transactions of the login's accounts.
 
         :param kefiya_import: kefiya_import doc name
         :type kefiya_import: str
-        :return: List of max 10 transactions and all new payment entries
+        :return: The booked and pending transactions and the new Bank Transactions
         """
-        try:
-            self.interactive.show_progress_realtime(
-                _("Start transaction import"), 40, reload=False
-            )
-            curr_doc = frappe.get_doc("Kefiya Import", kefiya_import)
-            new_bank_transactions = None
-            tansactions = self.get_fints_transactions(
-                curr_doc.from_date,
-                curr_doc.to_date
-            )
+        from .fints_import import import_or_explain
 
-            if(len(tansactions) == 0):
-                frappe.msgprint(_("No transaction found"))
-            else:
-                try:
-                    save_file(
-                        kefiya_import + ".json",
-                        json.dumps(
-                            tansactions, ensure_ascii=False
-                        ).replace(",", ",\n").encode('utf8'),
-                        'Kefiya Import',
-                        kefiya_import,
-                        folder='Home/Attachments/FinTS',
-                        decode=False,
-                        is_private=1,
-                        df=None
-                    )
-                except Exception as e:
-                    frappe.throw(_("Failed to attach file"), e)
-
-                # Some banks (CAMT) nest one list of transactions per statement
-                # instead of returning one flat list (MT940), so tansactions[0]
-                # can itself be a list -> guard against both shapes here.
-                first_txn = tansactions[0][0] if isinstance(tansactions[0], list) else tansactions[0]
-                last_txn = tansactions[-1][-1] if isinstance(tansactions[-1], list) else tansactions[-1]
-
-                curr_doc.start_date = first_txn.get("date") or first_txn.get("ValueDate.Date")
-                curr_doc.end_date   = last_txn.get("date") or last_txn.get("ValueDate.Date")
-
-                importer = ImportBankTransaction(self.kefiya_login, self.interactive)
-                importer.kefiya_import(tansactions)
-
-                if len(importer.bank_transactions) == 0:
-                    frappe.msgprint(_("No new payments found"))
-                else:
-                    # Save payment entries
-                    frappe.db.commit()
-
-                    frappe.msgprint(_(
-                        "Found a total of '{0}' payments"
-                    ).format(
-                        len(importer.bank_transactions)
-                    ))
-                new_bank_transactions = importer.bank_transactions
-
-            curr_doc.submit()
-            self.interactive.show_progress_realtime(
-                _("Bank Transaction import completed"), 100, reload=False
-            )
-
-            # auto_assignment = AssignmentController().auto_assign_payments()
-            return {
-                "transactions": tansactions,
-                "payments": new_bank_transactions,
-                # "assignment": auto_assignment
-            }
-        except FetchFailed:
-            # Already a clear message for the user; don't wrap it
-            raise
-        except Exception as e:
-            frappe.throw(_(
-                "Error parsing transactions<br>{0}"
-            ).format(str(e)), frappe.get_traceback())
+        return import_or_explain(self, kefiya_import)
 
 
 class FinTSInteractive:

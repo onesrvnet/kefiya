@@ -29,11 +29,17 @@ from kefiya.utils.fints_controller_legacy import TanAuthenticationRequired
 CONTROLLERS = (fints_controller.FinTSController, fints_controller_legacy.FinTSController)
 
 
+def bank_sends(**kwargs):
+    """Stand in for the bank request of a fetch (get_booked_and_pending)."""
+    return patch.object(fints_controller, "get_booked_and_pending", **kwargs)
+
+
 def make_controller(cls):
     """Build a controller without its __init__, which logs in to the bank."""
     controller = cls.__new__(cls)
     controller.kefiya_login = frappe._dict(
-        name="DKB Test", account_iban="DE02120300000000202051"
+        name="DKB Test", account_iban="DE02120300000000202051", bank_account="DKB - Test",
+        company="_Test GmbH",
     )
     controller.fints_connection = MagicMock()
     controller.fints_connection._standing_dialog = None
@@ -48,10 +54,8 @@ class TestFetchTanRequired(FrappeTestCase):
         for cls in CONTROLLERS:
             with self.subTest(controller=cls.__module__):
                 controller = make_controller(cls)
-                controller.fints_connection.get_transactions.return_value = MagicMock(
-                    spec=NeedTANResponse
-                )
-                with self.assertRaises(FetchTanRequired):
+                with bank_sends(return_value=MagicMock(spec=NeedTANResponse)), \
+                        self.assertRaises(FetchTanRequired):
                     controller.get_fints_transactions(start, add_days(getdate(), -1))
 
     def test_sca_required_error_on_fetch_raises_clear_error(self):
@@ -59,20 +63,18 @@ class TestFetchTanRequired(FrappeTestCase):
         for cls in CONTROLLERS:
             with self.subTest(controller=cls.__module__):
                 controller = make_controller(cls)
-                controller.fints_connection.get_transactions.side_effect = (
-                    FinTSSCARequiredError("SCA required")
-                )
-                with self.assertRaises(FetchTanRequired):
+                with bank_sends(side_effect=FinTSSCARequiredError("SCA required")), \
+                        self.assertRaises(FetchTanRequired):
                     controller.get_fints_transactions(start, add_days(getdate(), -1))
 
     def test_import_passes_tan_error_through_unwrapped(self):
         for cls in CONTROLLERS:
             with self.subTest(controller=cls.__module__):
                 controller = make_controller(cls)
-                controller.get_fints_transactions = MagicMock(
-                    side_effect=FetchTanRequired("TAN needed")
-                )
-                with patch("frappe.get_doc"), self.assertRaises(FetchTanRequired):
+                with patch("frappe.get_doc"), \
+                        patch("kefiya.utils.fints_import.fetch_fints_statement",
+                              side_effect=FetchTanRequired("TAN needed")), \
+                        self.assertRaises(FetchTanRequired):
                     controller.import_fints_transactions("KEFIYA-IMPORT-TEST")
 
 
@@ -307,11 +309,10 @@ class TestFetchBankRefusal(FrappeTestCase):
             with self.subTest(controller=cls.__module__):
                 controller = make_controller(cls)
                 controller.fints_connection.connection.session = requests.Session()
-                controller.fints_connection.get_transactions.side_effect = bank_responds(
+                with bank_sends(side_effect=bank_responds(
                     "9010", "Zeitraum nicht zulässig",
                     FinTSClientError("Error during dialog initialization, could not fetch BPD."),
-                )
-                with patch("frappe.log_error", return_value=frappe._dict(name="ERR-0002")), \
+                )), patch("frappe.log_error", return_value=frappe._dict(name="ERR-0002")), \
                         self.assertRaises(FetchRefused) as ctx:
                     controller.get_fints_transactions(add_days(getdate(), -400), add_days(getdate(), -1))
 
@@ -326,15 +327,15 @@ class TestFetchBankRefusal(FrappeTestCase):
             with self.subTest(controller=cls.__module__):
                 controller = make_controller(cls)
                 controller.fints_connection.connection.session = requests.Session()
-                controller.fints_connection.get_transactions.side_effect = FinTSClientPINError("PIN wrong?")
-                with patch("frappe.log_error"), self.assertRaises(FinTSClientPINError):
+                with bank_sends(side_effect=FinTSClientPINError("PIN wrong?")), \
+                        patch("frappe.log_error"), self.assertRaises(FinTSClientPINError):
                     controller.get_fints_transactions(add_days(getdate(), -30), add_days(getdate(), -1))
 
     def test_tan_on_fetch_is_not_logged(self):
         controller = make_controller(fints_controller.FinTSController)
         controller.fints_connection.connection.session = requests.Session()
-        controller.fints_connection.get_transactions.side_effect = FinTSSCARequiredError("SCA required")
-        with patch("frappe.log_error") as log_error, self.assertRaises(FetchTanRequired):
+        with bank_sends(side_effect=FinTSSCARequiredError("SCA required")), \
+                patch("frappe.log_error") as log_error, self.assertRaises(FetchTanRequired):
             controller.get_fints_transactions(add_days(getdate(), -120), add_days(getdate(), -1))
         log_error.assert_not_called()
 
@@ -342,8 +343,10 @@ class TestFetchBankRefusal(FrappeTestCase):
         for cls in CONTROLLERS:
             with self.subTest(controller=cls.__module__):
                 controller = make_controller(cls)
-                controller.get_fints_transactions = MagicMock(side_effect=FetchRefused("refused"))
-                with patch("frappe.get_doc"), self.assertRaises(FetchRefused):
+                with patch("frappe.get_doc"), \
+                        patch("kefiya.utils.fints_import.fetch_fints_statement",
+                              side_effect=FetchRefused("refused")), \
+                        self.assertRaises(FetchRefused):
                     controller.import_fints_transactions("KEFIYA-IMPORT-TEST")
 
 
@@ -657,14 +660,13 @@ class TestAccountsAfterTan(FrappeTestCase):
         fints_client.get_sepa_accounts.return_value = [ACCOUNT]
         dialog_at_fetch = []
 
-        def get_transactions(*args):
-            dialog_at_fetch.append(fints_client._standing_dialog)
-            return []
-        fints_client.get_transactions.side_effect = get_transactions
+        def get_booked_and_pending(client, *args):
+            dialog_at_fetch.append(client._standing_dialog)
+            return [], []
 
         controller, kefiya_login = self.answer_tan_prompt(fints_client, "_continue_dialog_initialization")
         kefiya_login.account_iban = ACCOUNT.iban
-        with controller:
+        with controller, bank_sends(side_effect=get_booked_and_pending):
             controller.get_fints_transactions()
 
         self.assertEqual(dialog_at_fetch, ["resumed dialog"])
@@ -736,9 +738,9 @@ class TestImportWithTan(FrappeTestCase):
         fints_client = MagicMock()
         fints_client._standing_dialog = "open dialog"
         fints_client.connection.session = requests.Session()
-        fints_client.get_transactions.return_value = []
 
-        fints_controller.fetch_fints_transactions(fints_client, ACCOUNT, None, None)
+        with bank_sends(return_value=([], [])):
+            fints_controller.fetch_fints_transactions(fints_client, ACCOUNT, None, None)
 
         fints_client.__enter__.assert_not_called()
 
@@ -746,8 +748,8 @@ class TestImportWithTan(FrappeTestCase):
         fints_client = MagicMock()
         fints_client._standing_dialog = None
         fints_client.connection.session = requests.Session()
-        fints_client.get_transactions.return_value = []
 
-        fints_controller.fetch_fints_transactions(fints_client, ACCOUNT, None, None)
+        with bank_sends(return_value=([], [])):
+            fints_controller.fetch_fints_transactions(fints_client, ACCOUNT, None, None)
 
         fints_client.__enter__.assert_called_once_with()

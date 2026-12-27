@@ -19,6 +19,8 @@
   "import_settings_section",
   "get_accounts",
   "account_iban",
+  "import_all_accounts",
+  "import_pending_transactions",
   "failed_connection",
   "allowed_sync_days_in_past",
   "column_break_ydzf",
@@ -102,6 +104,22 @@
    "fieldname": "account_iban",
    "fieldtype": "Select",
    "label": "Account IBAN"
+  },
+  {
+   "default": "0",
+   "depends_on": "account_iban",
+   "description": "Also import the other accounts of this login, e.g. a savings account, each into the company Bank Account with the same IBAN. All accounts are fetched in one bank dialog, so one TAN covers them. Accounts without such a Bank Account are skipped.",
+   "fieldname": "import_all_accounts",
+   "fieldtype": "Check",
+   "label": "Import All Accounts"
+  },
+  {
+   "default": "1",
+   "depends_on": "account_iban",
+   "description": "Also import transactions the bank has not booked yet. Some banks, e.g. Commerzbank, report everything since the last account statement as pending. They are marked Pending at Bank and updated once booked; pending ones the bank drops are removed again, unless reconciled.",
+   "fieldname": "import_pending_transactions",
+   "fieldtype": "Check",
+   "label": "Import Pending Transactions"
   },
   {
    "default": "0",
@@ -220,7 +238,7 @@
  "icon": "fa fa-university",
  "image_field": "bank_logo",
  "links": [],
- "modified": "2026-10-31 15:00:00.000000",
+ "modified": "2026-12-27 13:00:00.000000",
  "modified_by": "Administrator",
  "module": "Kefiya",
  "name": "Kefiya Login",
