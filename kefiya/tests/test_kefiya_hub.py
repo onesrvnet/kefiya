@@ -230,6 +230,13 @@ class TestGetAccountsErrors(FrappeTestCase):
             def __init__(self, *args):
                 pass
 
+            # get_accounts uses the controller in a with block
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
             def get_fints_accounts(self):
                 raise error
 

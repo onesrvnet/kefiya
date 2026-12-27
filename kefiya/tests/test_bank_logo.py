@@ -259,6 +259,8 @@ class TestKefiyaLoginBankLogo(FrappeTestCase):
         from kefiya.utils import client
 
         controller = MagicMock()
+        # get_accounts uses the controller in a with block
+        controller.return_value.__enter__.return_value = controller.return_value
         controller.return_value.get_fints_accounts.return_value = [{"iban": "DE02120300000000202051"}]
         with patch.object(client, "_get_fints_controller", return_value=controller), self.lookup(
             found=True
