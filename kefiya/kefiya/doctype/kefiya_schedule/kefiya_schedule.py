@@ -54,7 +54,10 @@ def scheduled_import_fints_payments(manual=None):
                             'end_date': ['is', 'set']
                         },
                         fields=['name', 'end_date', 'modified'],
-                        order_by='end_date desc, modified desc'
+                        # the latest import: its end_date may lie before an
+                        # older one's, to fetch the booking of a pending
+                        # transaction or an account that is behind
+                        order_by='creation desc'
                     )[:1] or [None]
                     # Create new 'Kefiya Import' doc
                     kefiya_import = frappe.get_doc({

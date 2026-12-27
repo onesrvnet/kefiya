@@ -98,6 +98,37 @@ def get_import_accounts(kefiya_login):
     return accounts
 
 
+def imported_period(statements, with_pending):
+    """The first and the last date of the import; the scheduled import goes on from the last.
+
+    The last date is where the account furthest behind has its last booked
+    transaction, e.g. Commerzbank books a Girokonto only up to its last
+    statement while a Tagesgeld account may be booked up to yesterday. And it
+    is no later than the oldest pending transaction: the next import has to
+    fetch its booking, which takes it over.
+
+    :param statements: (account, statement) pairs, as fetched
+    :return: (start_date, end_date), both None without booked transactions
+    """
+    def dates(transactions):
+        return sorted(
+            getdate(transaction_date(t)) for t in flatten_transactions(transactions) if transaction_date(t)
+        )
+
+    starts, ends, pending = [], [], []
+    for _account, statement in statements:
+        booked = dates(statement.booked)
+        if booked:
+            starts.append(booked[0])
+            ends.append(booked[-1])
+        if with_pending:
+            pending += dates(statement.pending)
+
+    if not ends:
+        return None, None
+    return min(starts), min(ends + pending)
+
+
 def run_import(controller, kefiya_import):
     """Fetch the accounts of the controller's login and create Bank Transactions.
 
@@ -154,13 +185,10 @@ def run_import(controller, kefiya_import):
     if booked or pending:
         attach_bank_data(kefiya_import, statements)
 
-    # booked only: the next import has to start before the pending ones, so
-    # that their bookings are fetched and take them over
-    if booked:
-        dates = sorted(getdate(transaction_date(t)) for t in booked if transaction_date(t))
-        if dates:
-            curr_doc.start_date = dates[0]
-            curr_doc.end_date = dates[-1]
+    start_date, end_date = imported_period(statements, with_pending)
+    if end_date:
+        curr_doc.start_date = start_date
+        curr_doc.end_date = end_date
 
     report(importers, booked, pending, with_pending)
 

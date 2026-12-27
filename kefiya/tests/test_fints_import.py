@@ -555,13 +555,43 @@ class TestRunImport(BankAccountsTestCase):
         doc = frappe.get_doc("Kefiya Import", self.kefiya_import.name)
         self.assertEqual(doc.docstatus, 1)
         self.assertEqual(str(doc.start_date), "2026-11-15")
-        self.assertEqual(str(doc.end_date), "2026-12-01")
+        # booked up to 2026-12-01 on the Girokonto, but only up to 2026-11-15
+        # on the savings account: the next import has to start there
+        self.assertEqual(str(doc.end_date), "2026-11-15")
 
         attached = json.loads(save_file.call_args.args[1])
         self.assertEqual([a["iban"] for a in attached["accounts"]], [GIRO_IBAN, SAVINGS_IBAN])
         messages = " ".join(str(c.args[0]) for c in msgprint.call_args_list)
         self.assertIn(UNKNOWN_IBAN, messages)
         self.assertIn("pending", messages)
+
+    def test_period_ends_before_the_oldest_pending_transaction(self):
+        statements = [
+            (None, frappe._dict(
+                booked=[mt940_transaction("C", "1.00", date="2026-11-11"),
+                        mt940_transaction("C", "1.00", date="2026-12-09")],
+                pending=[mt940_transaction("C", "1.00", date="2026-12-24"),
+                         mt940_transaction("C", "1.00", date="2026-12-17")],
+            )),
+            (None, frappe._dict(booked=[[mt940_transaction("C", "1.00", date="2026-12-19")]], pending=[])),
+        ]
+        self.assertEqual(
+            [str(d) for d in fints_import.imported_period(statements, with_pending=True)],
+            ["2026-11-11", "2026-12-09"],
+        )
+        statements[0][1].booked = [mt940_transaction("C", "1.00", date="2026-12-20")]
+        self.assertEqual(
+            [str(d) for d in fints_import.imported_period(statements, with_pending=True)],
+            ["2026-12-19", "2026-12-17"],
+        )
+        self.assertEqual(
+            [str(d) for d in fints_import.imported_period(statements, with_pending=False)],
+            ["2026-12-19", "2026-12-19"],
+        )
+        self.assertEqual(
+            fints_import.imported_period([(None, frappe._dict(booked=[], pending=[]))], True),
+            (None, None),
+        )
 
     def test_refused_other_account_does_not_stop_the_main_account(self):
         controller, _bank = self.controller({})
