@@ -100,6 +100,7 @@ frappe.ui.form.on('Kefiya Login', {
 					default: ibanList.includes(frm.doc.account_iban) ? frm.doc.account_iban : ibanList[0],
 					reqd: 1,
 				},
+				...kefiya.import_all_accounts_field(ibanList, frm.doc.import_all_accounts),
 			],
 			primary_action_label: __("Save"),
 			primary_action: async (values) => {
@@ -108,6 +109,7 @@ frappe.ui.form.on('Kefiya Login', {
 				// now outdated form.
 				await frappe.db.set_value("Kefiya Login", frm.doc.name, {
 					account_iban: values.account_iban,
+					import_all_accounts: values.import_all_accounts ? 1 : 0,
 					iban_list: JSON.stringify(ibanList),
 				});
 				// only now: if saving fails, the dialog and the choice stay

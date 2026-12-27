@@ -3,6 +3,26 @@
 
 frappe.provide("kefiya.interactive");
 
+/**
+ * The "Import All Accounts" check for the dialogs that choose the account of
+ * a Kefiya Login (form and Kefiya page). Only offered when the bank returned
+ * more than one account.
+ */
+kefiya.import_all_accounts_field = function(ibans, current) {
+	if (!ibans || ibans.length < 2) return [];
+	return [
+		{
+			fieldtype: "Check",
+			fieldname: "import_all_accounts",
+			label: __("Import All Accounts"),
+			default: current ? 1 : 0,
+			description: __(
+				"Also import the other accounts, each into the company Bank Account with the same IBAN. One TAN covers all of them."
+			),
+		},
+	];
+};
+
 kefiya.interactive = {
 	updateQueue: Promise.resolve(),
 	progressState: {},

@@ -137,9 +137,17 @@ kefiya.hub.register_view(
 				return l && l.last_import && l.last_import.to_date;
 			};
 			// continue where the last import ended; Kefiya Import allows 90 days back
+			// pending transactions are taken over by their booking, so start
+			// before the oldest one that is still pending
+			const pending_since = (name) => {
+				const l = hub.data && hub.data.logins.find((d) => d.name === name);
+				return l && l.pending_since;
+			};
 			const default_from = (login) => {
 				const oldest = frappe.datetime.add_days(today, -90);
-				const from = last_import(login) || frappe.datetime.add_days(today, -7);
+				let from = last_import(login) || frappe.datetime.add_days(today, -7);
+				const pending = pending_since(login);
+				if (pending && pending < from) from = pending;
 				return from < oldest ? oldest : from;
 			};
 

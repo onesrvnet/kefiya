@@ -5,6 +5,8 @@ import frappe
 from frappe.utils import add_days, getdate, nowdate
 from frappe.utils.scheduler import is_scheduler_inactive
 
+from kefiya.utils.fints_import import get_import_accounts
+
 # A login that has not imported for this many days needs attention
 STALE_IMPORT_DAYS = 3
 
@@ -20,6 +22,7 @@ def get_overview(company=None):
             "name", "company", "bank_account", "account_iban",
             "erpnext_account", "failed_connection", "tan_state_updated",
             "enable_tan_authentication", "bank_logo", "modified",
+            "import_all_accounts", "iban_list",
         ],
         order_by="login_name asc",
     )
@@ -35,6 +38,9 @@ def get_overview(company=None):
     open_transactions = get_open_transactions(company)
 
     for login in logins:
+        login.import_accounts = get_import_accounts(login)
+        login.pop("iban_list", None)
+        login.pending_since = get_pending_since(login.import_accounts)
         login.has_client_state = login.name in with_state
         login.schedule = schedule.get(login.name)
         login.last_import = last_imports.get(login.name)
@@ -45,7 +51,7 @@ def get_overview(company=None):
     return {
         "logins": logins,
         "recent_imports": get_recent_imports(company),
-        "bank_accounts": get_bank_account_summary(company, open_transactions),
+        "bank_accounts": get_bank_account_summary(company, open_transactions, logins),
         "scheduler_active": not is_scheduler_inactive(),
         "steps": get_steps(logins, open_transactions),
     }
@@ -67,6 +73,25 @@ def record_failed_connection(kefiya_login):
         "account_iban": None,
     })
     return failed
+
+
+def get_pending_since(import_accounts):
+    """Date of the oldest Bank Transaction of these accounts still pending at the bank.
+
+    The next import starts there at the latest, so that it fetches their
+    bookings, which then take them over.
+    """
+    bank_accounts = [a.bank_account for a in import_accounts if a.bank_account]
+    if not bank_accounts or not frappe.db.has_column("Bank Transaction", "kefiya_pending"):
+        return None
+    oldest = frappe.get_all(
+        "Bank Transaction",
+        filters={"bank_account": ["in", bank_accounts], "docstatus": 1, "kefiya_pending": 1},
+        fields=["date"],
+        order_by="date asc",
+        limit=1,
+    )
+    return oldest[0].date if oldest else None
 
 
 def get_login_status(login):
@@ -197,7 +222,7 @@ def _aggregate_fields():
     ]
 
 
-def get_bank_account_summary(company, open_transactions):
+def get_bank_account_summary(company, open_transactions, logins=None):
     filters = {"is_company_account": 1}
     if company:
         filters["company"] = company
@@ -210,6 +235,9 @@ def get_bank_account_summary(company, open_transactions):
         frappe.get_all("Kefiya Login", filters={"bank_account": ["is", "set"]},
                        pluck="bank_account")
     )
+    # and the other accounts the logins import (Import All Accounts)
+    for login in logins or []:
+        linked.update(a.bank_account for a in login.get("import_accounts") or [] if a.bank_account)
     for account in accounts:
         account.has_login = account.name in linked
         account.open = open_transactions.get(account.name, {})

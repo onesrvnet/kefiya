@@ -74,7 +74,9 @@ kefiya.hub.register_view(
 					${logo}
 					<div class="kefiya-login-title">
 						<div class="kefiya-section-title">${esc(l.name)}</div>
-						<div class="text-muted small">${esc(l.account_iban || __("No account chosen"))}</div>
+						<div class="text-muted small">${esc(
+							(l.import_accounts || []).map((a) => a.iban).join(", ") || __("No account chosen")
+						)}</div>
 					</div>
 					<span class="indicator-pill ${status.color}">${status.label}</span>
 				</div>
@@ -83,10 +85,30 @@ kefiya.hub.register_view(
 						? ""
 						: `<div class="kefiya-hint">${__("Not linked to an ERPNext Bank Account, so nothing can be imported.")}</div>`
 				}
+				${(l.import_accounts || [])
+					.filter((a) => !a.bank_account)
+					.map(
+						(a) =>
+							`<div class="kefiya-hint">${__(
+								"Account {0} is skipped: no company Bank Account has this IBAN.",
+								[esc(a.iban)]
+							)}</div>`
+					)
+					.join("")}
 				${l.failed_connection ? `<div class="kefiya-hint kefiya-hint-error">${__("{0} failed connection attempts. Check the login data, then load the accounts again.", [l.failed_connection])}</div>` : ""}
 				<div class="kefiya-card-rows">
 					${row(__("Company"), esc(l.company || ""))}
-					${row(__("Bank Account"), esc(l.bank_account || "–"))}
+					${row(
+						__("Bank Account"),
+						esc(
+							(l.import_accounts || [])
+								.map((a) => a.bank_account)
+								.filter(Boolean)
+								.join(", ") ||
+								l.bank_account ||
+								"–"
+						)
+					)}
 					${row(__("Imported until"), l.last_import ? frappe.datetime.str_to_user(l.last_import.to_date) : __("Never"))}
 					${row(__("Schedule"), schedule)}
 					${row(__("TAN"), l.enable_tan_authentication ? __("On") : __("Off"))}
@@ -139,7 +161,8 @@ kefiya.hub.register_view(
 				frappe.msgprint(__("The bank returned no accounts for this login."));
 				return;
 			}
-			const current = (hub.data.logins.find((l) => l.name === name) || {}).account_iban;
+			const login = hub.data.logins.find((l) => l.name === name) || {};
+			const current = login.account_iban;
 			const dialog = new frappe.ui.Dialog({
 				title: __("Choose Bank Account"),
 				fields: [
@@ -151,11 +174,13 @@ kefiya.hub.register_view(
 						default: ibans.includes(current) ? current : ibans[0],
 						reqd: 1,
 					},
+					...kefiya.import_all_accounts_field(ibans, login.import_all_accounts),
 				],
 				primary_action_label: __("Save"),
 				primary_action: async (values) => {
 					await frappe.db.set_value("Kefiya Login", name, {
 						account_iban: values.account_iban,
+						import_all_accounts: values.import_all_accounts ? 1 : 0,
 						iban_list: JSON.stringify(ibans),
 					});
 					dialog.hide();
